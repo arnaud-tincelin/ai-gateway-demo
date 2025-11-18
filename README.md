@@ -13,10 +13,10 @@ Usage:
     uv sync
     ```
 
-1. execute playbook [setup.ipynb](./setup.ipynb)
+1. deploy your infrastructure with [setup.ipynb](./setup.ipynb)
 1. run labs in any order:
     - [load-balancing.ipynb](./load-balancing.ipynb)
     - [semantic-caching.ipynb](./semantic-caching.ipynb)
     - [token-metrics-emitting.ipynb](./token-metrics-emitting.ipynb)
     - [token-rate-limiting.ipynb](./token-rate-limiting.ipynb)
-1. execute playbook [clean-up-resources.ipynb](./clean-up-resources.ipynb)
+1. remove the infrastructure with [clean-up-resources.ipynb](./clean-up-resources.ipynb)
