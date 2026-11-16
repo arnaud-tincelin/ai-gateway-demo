@@ -1,0 +1,15 @@
+name: ai-gateway-demo
+
+infra:
+  provider: bicep
+  path: infra
+
+hooks:
+  preprovision:
+    shell: sh
+    run: uv run python shared/utils.py preprovision
+    interactive: false
+  postprovision:
+    shell: sh
+    run: uv run python shared/utils.py postprovision
+    interactive: false
