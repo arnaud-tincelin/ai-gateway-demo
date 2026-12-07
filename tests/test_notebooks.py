@@ -199,31 +199,104 @@ class NotebookTests(unittest.TestCase):
                 exec(code_cells("clean-up-resources.ipynb")[0], {})
             command.assert_not_called()
 
-    def test_telemetry_waits_for_all_three_identities_not_just_any_rows(self):
+    def test_request_logs_wait_until_they_cover_this_runs_tokens(self):
+        import datetime
+
         columns = [{"name": name} for name in (
-            "TimeGenerated", "TotalTokens", "InputTokens", "OutputTokens", "ApiKeyId",
+            "TimeGenerated", "TotalTokens", "InputTokens", "OutputTokens", "EstimatedCost", "ApiKeyId",
         )]
         rows = [
-            ["2026-11-13T09:00:00Z", 100, 40, 60, f"metrics-{i}"] for i in range(1, 4)
+            ["2026-12-07T18:00:00Z", 100, 40, 60, 0.0001, f"metrics-{i}"] for i in range(1, 4)
         ]
+        # Every key is present, but metrics-3 has not logged all of this run's tokens yet.
+        partial_rows = rows[:2] + [["2026-12-07T18:00:00Z", 60, 20, 40, 0.0001, "metrics-3"]]
         responses = [
-            {"tables": [{"columns": columns, "rows": rows[:1]}]},
+            {"tables": [{"columns": columns, "rows": partial_rows}]},
             {"tables": [{"columns": columns, "rows": rows}]},
         ]
         namespace = {
             "utils": utils, "model_alias": "token-metrics-emitting",
             "workspace_id": lab_fixture()["monitoring"]["logAnalyticsCustomerId"],
-            "subscription_id": lab_fixture()["subscriptionId"], "runtime_keys": ["a", "b", "c"],
+            "subscription_id": lab_fixture()["subscriptionId"],
+            "run_started_at": datetime.datetime(2026, 12, 7, 18, 0, tzinfo=datetime.timezone.utc),
+            "run_tokens": {f"metrics-{i}": 100 for i in range(1, 4)},
         }
         with (
             patch.object(utils, "query_log_analytics", side_effect=responses) as query,
             patch("time.sleep") as sleep,
             redirect_stdout(io.StringIO()),
         ):
-            exec(code_cells("token-metrics-emitting.ipynb")[3], namespace)
+            exec(code_cells("token-metrics-emitting.ipynb")[4], namespace)
         self.assertEqual(query.call_count, 2)
         sleep.assert_called_once_with(15)
-        self.assertEqual(namespace["df"]["ApiKeyId"].nunique(), 3)
+        self.assertIn("datetime(2026-12-07T17:59:00Z)", query.call_args.args[1])
+        self.assertEqual(namespace["df"]["TotalTokens"].sum(), 300)
+
+    def test_native_token_metric_measures_the_increase_of_this_run(self):
+        def series(key, token_type, value, instance="a"):
+            return {"metric": {"azure.ai_gateway.api_key_id": key, "gen_ai.token.type": token_type,
+                               "service.instance.id": instance},
+                    "value": [1796666905.3, str(value)]}
+
+        def usage(totals, instance="a"):
+            return [
+                series(key, token_type, value * total / 30, instance)
+                for key, total in totals.items()
+                for token_type, value in (("prompt_tokens", 20), ("completion_tokens", 10), ("total_tokens", 30))
+            ]
+
+        # An earlier run left cumulative counters behind, including a series of an instance that has since stopped.
+        baseline = usage({"metrics-1": 30}) + usage({"metrics-2": 300}, instance="stopped")
+        not_yet_exported = usage({"metrics-1": 30, "metrics-2": 15, "metrics-3": 30})
+        exported = usage({"metrics-1": 60, "metrics-2": 30, "metrics-3": 30}) + usage({"metrics-1": 15}, "new")
+        endpoint = "https://amw.swedencentral.prometheus.monitor.azure.com"
+        namespace = {"utils": utils, "lab": lab_fixture(), "model_alias": "token-metrics-emitting"}
+        with (
+            patch.object(utils, "get_prometheus_endpoint", return_value=endpoint),
+            patch.object(utils, "query_prometheus", side_effect=[baseline, not_yet_exported, exported]) as query,
+            patch("time.sleep") as sleep,
+            redirect_stdout(io.StringIO()),
+        ):
+            exec(code_cells("token-metrics-emitting.ipynb")[1], namespace)
+            self.assertEqual(namespace["run_tokens"], {f"metrics-{i}": 0 for i in range(1, 4)})
+            namespace["run_tokens"].update({"metrics-1": 45, "metrics-2": 30, "metrics-3": 30})
+            exec(code_cells("token-metrics-emitting.ipynb")[5], namespace)
+        sleep.assert_called_once_with(15)
+        promql = query.call_args.args[1]
+        self.assertIn('__name__="azure.ai_gateway.client.token.usage"', promql)
+        self.assertIn('"gen_ai.request.model"="token-metrics-emitting"', promql)
+        self.assertIn(lab_fixture()["monitoring"]["applicationInsightsId"].lower(), promql)
+        metrics = namespace["metrics"]
+        self.assertEqual(list(metrics.index), ["metrics-1", "metrics-2", "metrics-3"])
+        self.assertEqual(list(metrics.columns), ["prompt_tokens", "completion_tokens", "total_tokens"])
+        self.assertEqual(list(metrics["total_tokens"]), [45, 30, 30])
+        self.assertEqual(list(metrics["prompt_tokens"]), [30, 20, 20])
+
+    def test_routing_telemetry_requires_a_failover_attempt(self):
+        import datetime
+
+        columns = [{"name": name} for name in ("Backend", "Attempt", "Status", "Records")]
+        without_failover = {"tables": [{"columns": columns, "rows": [["lb-frc/frc-chat", 1, 200, 3]]}]}
+        with_failover = {"tables": [{"columns": columns, "rows": [
+            ["lb-frc/frc-chat", 1, 200, 3],
+            ["lb-frc/frc-chat", 1, 429, 1],
+            ["lb-uks/uks-chat", 2, 200, 1],
+        ]}]}
+        namespace = {
+            "utils": utils, "lab": lab_fixture(), "model_alias": "load-balancing",
+            "routing_started_at": datetime.datetime(2026, 12, 7, 18, 0, tzinfo=datetime.timezone.utc),
+            "api_runs": [(0.1, "France Central", 200)] * 3 + [(0.1, "UK South", 200)],
+            "successful_sdk_calls": 0,
+        }
+        with (
+            patch.object(utils, "query_log_analytics", side_effect=[without_failover, with_failover]) as query,
+            patch("time.sleep") as sleep,
+            redirect_stdout(io.StringIO()),
+        ):
+            exec(code_cells("load-balancing.ipynb")[4], namespace)
+        sleep.assert_called_once_with(15)
+        self.assertIn("datetime(2026-12-07T17:59:00Z)", query.call_args.args[1])
+        self.assertEqual(namespace["routing"]["Attempt"].max(), 2)
 
 
 if __name__ == "__main__":

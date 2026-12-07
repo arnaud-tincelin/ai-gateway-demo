@@ -61,35 +61,37 @@ resource gatewayAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
-// The deployed public CLI contract is not yet included in Bicep's resource types.
+// The generally available 2026-11-01 AI Gateway types are not yet bundled with the Bicep compiler.
 #disable-next-line BCP081
-resource gateway 'Microsoft.ApiManagement/aigateways@2025-09-01-preview' existing = {
+resource gateway 'Microsoft.ApiManagement/aigateways@2026-11-01' existing = {
   name: gatewayName
 }
 
 #disable-next-line BCP081
-resource defaultWorkspace 'Microsoft.ApiManagement/aigateways/workspaces@2025-09-01-preview' existing = {
+resource defaultWorkspace 'Microsoft.ApiManagement/aigateways/workspaces@2026-11-01' existing = {
   parent: gateway
   name: 'default'
 }
 
 #disable-next-line BCP081
-resource provider 'Microsoft.ApiManagement/aigateways/workspaces/modelProviders@2025-09-01-preview' = {
+resource provider 'Microsoft.ApiManagement/aigateways/workspaces/modelProviders@2026-11-01' = {
   parent: defaultWorkspace
   name: providerName
   properties: {
-    kind: 'Foundry'
+    modelProviderType: 'Foundry'
     displayName: providerName
     foundry: {
-      endpoint: account.properties.endpoint
+      endpoint: {
+        url: account.properties.endpoint
+      }
       resourceIds: [
         account.id
       ]
-      authentication: {
-        kind: 'ManagedIdentity'
-        managedIdentity: {
-          resource: 'https://cognitiveservices.azure.com/'
-        }
+    }
+    // The gateway's system-assigned identity calls Foundry with the Foundry User role granted above.
+    authentication: {
+      managedIdentity: {
+        resource: 'https://cognitiveservices.azure.com/'
       }
     }
   }

@@ -9,6 +9,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import requests
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shared"))
 import utils
 
@@ -182,8 +184,26 @@ class UtilsTests(unittest.TestCase):
             self.assertEqual(utils.get_runtime_key(self.lab["loadBalancing"]["apiKeyId"]), secret)
         args = process.call_args.args[0]
         self.assertIn("post", args)
-        self.assertTrue(any("/listSecrets?api-version=2025-09-01-preview" in arg for arg in args))
+        self.assertTrue(any("/listSecrets?api-version=2026-11-01" in arg for arg in args))
         self.assertNotIn(secret, self.output.getvalue())
+
+    def test_commands_resolve_windows_launchers_but_log_the_logical_command(self):
+        result = subprocess.CompletedProcess(["az"], 0, "{}", "")
+        launcher = r"C:\Program Files\Azure CLI\wbin\az.cmd"
+        with (
+            patch.object(utils.shutil, "which", return_value=launcher) as which,
+            patch.object(utils.subprocess, "run", return_value=result) as process,
+        ):
+            utils.run(["az", "account", "show"])
+        which.assert_called_once_with("az")
+        self.assertEqual(process.call_args.args[0], [launcher, "account", "show"])
+        self.assertEqual(process.call_args.kwargs["encoding"], "utf-8")
+        self.assertIn("Running: az account show", self.output.getvalue())
+
+    def test_location_accepts_any_region_name_but_not_display_names(self):
+        self.assertEqual(utils.LabConfig("aigw-labs", SUBSCRIPTION, "westeurope").location, "westeurope")
+        with self.assertRaises(ValueError):
+            utils.LabConfig("aigw-labs", SUBSCRIPTION, "West Europe")
 
     def test_runtime_key_rejects_classic_apim_and_arbitrary_urls(self):
         with patch.object(utils, "run") as command:
@@ -216,6 +236,7 @@ class UtilsTests(unittest.TestCase):
         self.assertIn(utils.MONITORING_PUBLISHER_ROLE, role_args)
         self.assertIn(str(utils.ROOT / "infra" / "telemetry.bicep"), deployment_args)
         self.assertIn("metricsEndpoint=https://monitor.example/metrics", deployment_args)
+        self.assertFalse(any(arg.startswith("applicationInsightsId=") for arg in deployment_args))
 
     def test_telemetry_timeout_never_creates_a_broken_exporter(self):
         with (
@@ -226,14 +247,76 @@ class UtilsTests(unittest.TestCase):
                 utils.configure_telemetry(self.config, self.lab, timeout_seconds=0)
             command.assert_not_called()
 
+    def test_telemetry_exporter_deployment_retries_while_rbac_propagates(self):
+        properties = {
+            "DataCollectionRuleResourceId": f"/subscriptions/{SUBSCRIPTION}/resourceGroups/m/providers/"
+            "Microsoft.Insights/dataCollectionRules/dcr",
+            "OTLPMetricsEndpoint": "https://monitor.example/metrics",
+            "OTLPLogsEndpoint": "https://monitor.example/logs",
+            "OTLPTracesEndpoint": "https://monitor.example/traces",
+        }
+        failure = subprocess.CalledProcessError(1, ["az"], output="", stderr="BadRequest: not authorized yet")
+        with (
+            patch.object(utils, "_run_json", return_value={"properties": properties}),
+            patch.object(utils, "run", side_effect=[utils.Output(True, ""), failure, utils.Output(True, "")]) as command,
+            patch.object(utils.time, "sleep") as sleep,
+        ):
+            utils.configure_telemetry(self.config, self.lab)
+        self.assertEqual(command.call_count, 3)
+        sleep.assert_called_once_with(30)
+
     def test_query_uses_log_analytics_audience_and_preserves_table_shape(self):
         result = {"tables": [{"columns": [{"name": "TotalTokens"}], "rows": [[42]]}]}
-        with patch.object(utils, "_run_json", return_value=result) as command:
-            self.assertEqual(utils.query_log_analytics(WORKSPACE, "OTelLogs | take 1", SUBSCRIPTION), result)
+        bodies = []
+
+        def read_body(args, **_):
+            body = args[args.index("--body") + 1]
+            self.assertTrue(body.startswith("@"))
+            bodies.append(json.loads(Path(body[1:]).read_text(encoding="utf-8")))
+            return result
+
+        query = "OTelLogs | where Attributes['a'] == \"b\" | take 1"
+        with patch.object(utils, "_run_json", side_effect=read_body) as command:
+            self.assertEqual(utils.query_log_analytics(WORKSPACE, query, SUBSCRIPTION), result)
         args = command.call_args.args[0]
         self.assertIn("https://api.loganalytics.io", args)
-        body = json.loads(args[args.index("--body") + 1])
-        self.assertEqual(body["timespan"], "PT1H")
+        self.assertEqual(bodies, [{"query": query, "timespan": "PT1H"}])
+        self.assertFalse(Path(args[args.index("--body") + 1][1:]).exists())
+
+    def test_prometheus_endpoint_comes_from_the_linked_monitor_workspace(self):
+        amw = f"/subscriptions/{SUBSCRIPTION}/resourceGroups/managed/providers/Microsoft.Monitor/accounts/amw"
+        endpoint = "https://amw-abc.swedencentral.prometheus.monitor.azure.com/"
+        with patch.object(utils, "_run_json", side_effect=[
+            {"properties": {"AzureMonitorWorkspaceResourceId": amw}},
+            {"properties": {"metrics": {"prometheusQueryEndpoint": endpoint}}},
+        ]) as command:
+            self.assertEqual(utils.get_prometheus_endpoint(self.lab), endpoint.rstrip("/"))
+        urls = [call.args[0][call.args[0].index("--url") + 1] for call in command.call_args_list]
+        self.assertTrue(urls[0].endswith(self.lab["monitoring"]["applicationInsightsId"] + "?api-version=2020-02-02"))
+        self.assertTrue(urls[1].endswith(amw + "?api-version=2023-04-03"))
+
+    def test_prometheus_query_uses_cli_token_without_logging_it(self):
+        token = "unit-test-token-not-real"
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps({"status": "success", "data": {"result": [{"value": [1, "7"]}]}}).encode()
+        endpoint = "https://amw-abc.swedencentral.prometheus.monitor.azure.com"
+        with (
+            patch.object(utils, "_run_json", return_value={"accessToken": token}) as command,
+            patch.object(utils.requests, "get", return_value=response) as get,
+        ):
+            self.assertEqual(utils.query_prometheus(endpoint, "up"), [{"value": [1, "7"]}])
+        self.assertIn("https://prometheus.monitor.azure.com", command.call_args.args[0])
+        self.assertEqual(get.call_args.args[0], f"{endpoint}/api/v1/query")
+        self.assertEqual(get.call_args.kwargs["params"], {"query": "up"})
+        self.assertEqual(get.call_args.kwargs["headers"], {"Authorization": f"Bearer {token}"})
+        self.assertNotIn(token, self.output.getvalue())
+
+    def test_prometheus_query_rejects_other_hosts_before_getting_a_token(self):
+        with patch.object(utils, "_run_json") as command:
+            with self.assertRaises(ValueError):
+                utils.query_prometheus("https://untrusted.example", "up")
+        command.assert_not_called()
 
     def test_query_partial_errors_and_missing_tables_are_not_hidden(self):
         for response in ({"error": {"code": "PartialError"}}, {"tables": []}):
@@ -264,27 +347,38 @@ class UtilsTests(unittest.TestCase):
     def test_cleanup_refuses_other_groups_with_same_azd_tag(self):
         group = self.lab["resourceGroupName"]
         tags = {"project": "ai-gateway-labs", "lab-id": "abcdefgh", "azd-env-name": "aigw-labs"}
-        with (
-            patch.object(utils, "get_lab_outputs", return_value=self.lab),
-            patch.object(utils, "_run_json", return_value={"tags": tags}),
-            patch.object(utils, "run", side_effect=[
-                utils.Output(True, "true"),
-                utils.Output(True, json.dumps([group, "unrelated"])),
-            ]) as command,
+        other_component = self.lab["monitoring"]["applicationInsightsId"].replace("insights-abcdefgh", "other")
+        for other in (
+            {"name": "unrelated", "managedBy": None},
+            {"name": "other_managed", "managedBy": other_component},
         ):
-            with self.assertRaisesRegex(ValueError, "Other groups"):
-                utils.cleanup_lab(self.config, group)
-        self.assertFalse(any("down" in call.args[0] for call in command.call_args_list))
+            with self.subTest(other=other["name"]):
+                with (
+                    patch.object(utils, "get_lab_outputs", return_value=self.lab),
+                    patch.object(utils, "_run_json", return_value={"tags": tags}),
+                    patch.object(utils, "run", side_effect=[
+                        utils.Output(True, "true"),
+                        utils.Output(True, json.dumps([{"name": group, "managedBy": None}, other])),
+                    ]) as command,
+                ):
+                    with self.assertRaisesRegex(ValueError, "Other groups"):
+                        utils.cleanup_lab(self.config, group)
+                self.assertFalse(any("down" in call.args[0] for call in command.call_args_list))
 
     def test_cleanup_checks_deletion_before_clearing_saved_outputs(self):
         group = self.lab["resourceGroupName"]
         tags = {"project": "ai-gateway-labs", "lab-id": "abcdefgh", "azd-env-name": "aigw-labs"}
+        # Application Insights copies the lab tags to its OTLP managed group; Azure deletes that group itself.
+        otlp_group = {
+            "name": "ai_insights-abcdefgh_00000000_managed",
+            "managedBy": self.lab["monitoring"]["applicationInsightsId"].upper(),
+        }
         with (
             patch.object(utils, "get_lab_outputs", return_value=self.lab),
             patch.object(utils, "_run_json", return_value={"tags": tags}),
             patch.object(utils, "run", side_effect=[
                 utils.Output(True, "true"),
-                utils.Output(True, json.dumps([group])),
+                utils.Output(True, json.dumps([{"name": group, "managedBy": None}, otlp_group])),
                 utils.Output(True, ""),
                 utils.Output(True, "false"),
                 utils.Output(True, ""),

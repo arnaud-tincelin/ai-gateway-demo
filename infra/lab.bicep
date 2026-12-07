@@ -41,8 +41,9 @@ resource gateway 'Microsoft.ApiManagement/aigateways@2026-11-01' = {
 }
 
 // AI Gateway creates its default workspace; the management API does not support workspace PUT.
+// The generally available 2026-11-01 AI Gateway types are not yet bundled with the Bicep compiler.
 #disable-next-line BCP081
-resource defaultWorkspace 'Microsoft.ApiManagement/aigateways/workspaces@2025-09-01-preview' existing = {
+resource defaultWorkspace 'Microsoft.ApiManagement/aigateways/workspaces@2026-11-01' existing = {
   parent: gateway
   name: 'default'
 }
@@ -80,18 +81,17 @@ module regionalBackends './foundry.bicep' = [
 ]
 
 #disable-next-line BCP081
-resource chatProvider 'Microsoft.ApiManagement/aigateways/workspaces/modelProviders@2025-09-01-preview' existing = {
+resource chatProvider 'Microsoft.ApiManagement/aigateways/workspaces/modelProviders@2026-11-01' existing = {
   parent: defaultWorkspace
   name: 'chat-foundry'
 }
 
 #disable-next-line BCP081
-resource chatModel 'Microsoft.ApiManagement/aigateways/workspaces/modelProviders/models@2025-09-01-preview' = {
+resource chatModel 'Microsoft.ApiManagement/aigateways/workspaces/modelProviders/models@2026-11-01' = {
   parent: chatProvider
   name: 'chat-mini'
   properties: {
     displayName: chatModelName
-    apiFormat: 'OpenAIChatCompletions'
     deployment: {
       resourceId: chatBackend.outputs.deploymentId
       modelName: chatModelName
@@ -104,13 +104,13 @@ resource chatModel 'Microsoft.ApiManagement/aigateways/workspaces/modelProviders
 }
 
 #disable-next-line BCP081
-resource primaryProvider 'Microsoft.ApiManagement/aigateways/workspaces/modelProviders@2025-09-01-preview' existing = {
+resource primaryProvider 'Microsoft.ApiManagement/aigateways/workspaces/modelProviders@2026-11-01' existing = {
   parent: defaultWorkspace
   name: 'lb-frc'
 }
 
 #disable-next-line BCP081
-resource secondaryProviders 'Microsoft.ApiManagement/aigateways/workspaces/modelProviders@2025-09-01-preview' existing = [
+resource secondaryProviders 'Microsoft.ApiManagement/aigateways/workspaces/modelProviders@2026-11-01' existing = [
   for backend in secondaryBackends: {
     parent: defaultWorkspace
     name: 'lb-${backend.name}'
@@ -118,13 +118,12 @@ resource secondaryProviders 'Microsoft.ApiManagement/aigateways/workspaces/model
 ]
 
 #disable-next-line BCP081
-resource secondaryModels 'Microsoft.ApiManagement/aigateways/workspaces/modelProviders/models@2025-09-01-preview' = [
+resource secondaryModels 'Microsoft.ApiManagement/aigateways/workspaces/modelProviders/models@2026-11-01' = [
   for (backend, i) in secondaryBackends: {
     parent: secondaryProviders[i]
     name: '${backend.name}-chat'
     properties: {
       displayName: '${backend.location} ${routingModelName}'
-      apiFormat: 'OpenAIChatCompletions'
       deployment: {
         resourceId: regionalBackends[i + 1].outputs.deploymentId
         modelName: routingModelName
@@ -138,12 +137,11 @@ resource secondaryModels 'Microsoft.ApiManagement/aigateways/workspaces/modelPro
 ]
 
 #disable-next-line BCP081
-resource primaryModel 'Microsoft.ApiManagement/aigateways/workspaces/modelProviders/models@2025-09-01-preview' = {
+resource primaryModel 'Microsoft.ApiManagement/aigateways/workspaces/modelProviders/models@2026-11-01' = {
   parent: primaryProvider
   name: 'frc-chat'
   properties: {
     displayName: 'francecentral ${routingModelName}'
-    apiFormat: 'OpenAIChatCompletions'
     deployment: {
       resourceId: regionalBackends[0].outputs.deploymentId
       modelName: routingModelName
@@ -193,10 +191,11 @@ resource loadBalancingAlias 'Microsoft.ApiManagement/aigateways/workspaces/alias
 }
 
 #disable-next-line BCP081
-resource tokenLimitAlias 'Microsoft.ApiManagement/aigateways/workspaces/aliases@2025-09-01-preview' = {
+resource tokenLimitAlias 'Microsoft.ApiManagement/aigateways/workspaces/aliases@2026-11-01' = {
   parent: defaultWorkspace
   name: 'token-rate-limiting'
   properties: {
+    description: 'Native tokenLimit policy: ${tokensPerMinute} tokens per minute for each runtime identity.'
     backendModels: [
       {
         resourceId: chatModel.id
@@ -219,10 +218,11 @@ resource tokenLimitAlias 'Microsoft.ApiManagement/aigateways/workspaces/aliases@
 }
 
 #disable-next-line BCP081
-resource tokenMetricsAlias 'Microsoft.ApiManagement/aigateways/workspaces/aliases@2025-09-01-preview' = {
+resource tokenMetricsAlias 'Microsoft.ApiManagement/aigateways/workspaces/aliases@2026-11-01' = {
   parent: defaultWorkspace
   name: 'token-metrics-emitting'
   properties: {
+    description: 'No metric policy: the gateway emits token usage and cost telemetry natively.'
     backendModels: [
       {
         resourceId: chatModel.id
@@ -234,7 +234,7 @@ resource tokenMetricsAlias 'Microsoft.ApiManagement/aigateways/workspaces/aliase
 }
 
 #disable-next-line BCP081
-resource runtimeKeys 'Microsoft.ApiManagement/aigateways/apiKeys@2025-09-01-preview' = [
+resource runtimeKeys 'Microsoft.ApiManagement/aigateways/apiKeys@2026-11-01' = [
   for keyName in keyNames: {
     parent: gateway
     name: keyName

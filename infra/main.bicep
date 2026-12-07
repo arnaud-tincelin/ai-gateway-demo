@@ -10,11 +10,8 @@ param environmentName string
 @maxLength(12)
 param uniqueName string = take(uniqueString(subscription().subscriptionId, environmentName, location), 8)
 
-@description('AI Gateway and monitoring region. These are the supported public preview regions.')
-@allowed([
-  'swedencentral'
-  'eastus2'
-])
+@description('Region for the AI Gateway, the shared chat model, and monitoring. AI Gateway and the chat model must be available there.')
+@metadata({ azd: { type: 'location' } })
 param location string = 'swedencentral'
 
 @description('Model shared by the token limit and token telemetry labs.')

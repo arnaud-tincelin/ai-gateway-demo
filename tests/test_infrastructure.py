@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -6,11 +7,12 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+GA_API_VERSION = "2026-11-01"
 
 
 def build(file):
     result = subprocess.run(
-        ["az", "bicep", "build", "--file", str(file), "--stdout"],
+        [shutil.which("az") or "az", "bicep", "build", "--file", str(file), "--stdout"],
         capture_output=True, text=True, check=True,
     )
     return json.loads(result.stdout)
@@ -46,18 +48,36 @@ class InfrastructureTests(unittest.TestCase):
     def test_default_workspace_is_referenced_not_created(self):
         self.assertFalse(any(r["type"].endswith("/workspaces") and r["type"].startswith("Microsoft.ApiManagement") for r in resources(self.main)))
 
-    def test_provider_and_model_payloads_follow_stable_wire_contract(self):
+    def test_every_gateway_resource_uses_the_ga_api(self):
+        gateway_resources = [
+            r for template in (self.main, self.telemetry) for r in resources(template)
+            if r["type"].startswith("Microsoft.ApiManagement/aigateways")
+        ]
+        self.assertEqual(len(gateway_resources), 11)
+        for resource in gateway_resources:
+            with self.subTest(type=resource["type"], name=resource["name"]):
+                self.assertEqual(resource["apiVersion"], GA_API_VERSION)
+
+    def test_provider_and_model_payloads_follow_ga_contract(self):
         all_resources = list(resources(self.main))
-        for provider in (r for r in all_resources if r["type"].endswith("/modelProviders")):
+        providers = [r for r in all_resources if r["type"].endswith("/modelProviders")]
+        self.assertEqual(len(providers), 2)
+        for provider in providers:
             properties = provider["properties"]
+            self.assertEqual(properties["modelProviderType"], "Foundry")
             self.assertIn("displayName", properties)
-            self.assertEqual(properties["foundry"]["authentication"]["kind"], "ManagedIdentity")
+            self.assertNotIn("kind", properties)
+            self.assertNotIn("authentication", properties["foundry"])
+            self.assertEqual(
+                properties["authentication"],
+                {"managedIdentity": {"resource": "https://cognitiveservices.azure.com/"}},
+            )
         models = [r for r in all_resources if r["type"].endswith("/modelProviders/models")]
         self.assertEqual(len(models), 3)
         for model in models:
             properties = model["properties"]
-            self.assertTrue({"displayName", "deployment", "supportedEndpoints", "apiFormat"} <= properties.keys())
-            self.assertEqual(properties["apiFormat"], "OpenAIChatCompletions")
+            self.assertTrue({"displayName", "deployment", "supportedEndpoints"} <= properties.keys())
+            self.assertNotIn("apiFormat", properties)
             self.assertEqual(properties["supportedEndpoints"], ["/openai/v1/chat/completions"])
             self.assertIn("resourceId", properties["deployment"])
 
@@ -68,8 +88,8 @@ class InfrastructureTests(unittest.TestCase):
             with self.subTest(provider=provider["name"]):
                 self.assertEqual(
                     provider["properties"]["foundry"]["endpoint"],
-                    "[reference(resourceId('Microsoft.CognitiveServices/accounts', "
-                    "parameters('accountName')), '2025-06-01').endpoint]",
+                    {"url": "[reference(resourceId('Microsoft.CognitiveServices/accounts', "
+                     "parameters('accountName')), '2025-06-01').endpoint]"},
                 )
 
     def test_routing_retries_and_excludes_failed_backends_without_changing_priorities(self):
@@ -111,7 +131,7 @@ class InfrastructureTests(unittest.TestCase):
         roles = [r for r in resources(self.main) if r["type"] == "Microsoft.Authorization/roleAssignments"]
         self.assertTrue(roles)
         for role in roles:
-            self.assertIn("Microsoft.CognitiveServices/accounts/", role["scope"])
+            self.assertIn("Microsoft.CognitiveServices/accounts", role["scope"])
             self.assertEqual(role["properties"]["principalType"], "ServicePrincipal")
             self.assertIn("gatewayPrincipalId", role["properties"]["principalId"])
         templates = [
@@ -138,11 +158,18 @@ class InfrastructureTests(unittest.TestCase):
     def test_telemetry_exports_all_signals_without_payload_capture(self):
         exporter = next(r for r in resources(self.telemetry) if r["type"].endswith("/telemetryExporters"))
         properties = exporter["properties"]
-        self.assertEqual(properties["kind"], "OpenTelemetry")
+        self.assertEqual(properties["telemetryExporterType"], "OpenTelemetry")
+        self.assertNotIn("kind", properties)
+        self.assertNotIn("applicationInsights", properties)
         self.assertIs(properties["payloadCapture"], False)
         otlp = properties["openTelemetry"]
-        self.assertTrue({"metricsEndpoint", "logsEndpoint", "tracesEndpoint"} <= otlp.keys())
-        self.assertEqual(otlp["credentials"]["managedIdentity"]["resource"], "https://monitor.azure.com")
+        self.assertEqual(otlp.keys(), {"metricsEndpoint", "logsEndpoint", "tracesEndpoint"})
+        for endpoint in otlp.values():
+            self.assertEqual(endpoint.keys(), {"url"})
+        self.assertEqual(
+            properties["authentication"],
+            {"managedIdentity": {"resource": "https://monitor.azure.com"}},
+        )
 
     def test_azd_parameters_and_hooks_are_wired(self):
         parameters = json.loads((ROOT / "infra" / "main.parameters.json").read_text())["parameters"]
@@ -150,9 +177,11 @@ class InfrastructureTests(unittest.TestCase):
         self.assertEqual(parameters["location"]["value"], "${AZURE_LOCATION}")
         project = yaml.safe_load((ROOT / "azure.yaml").read_text())
         self.assertEqual(project["infra"]["provider"], "bicep")
-        self.assertIn("preprovision", project["hooks"])
-        self.assertIn("postprovision", project["hooks"])
-        self.assertIn("shared/utils.py postprovision", project["hooks"]["postprovision"]["run"])
+        for hook in ("preprovision", "postprovision"):
+            for platform, shell in (("posix", "sh"), ("windows", "pwsh")):
+                with self.subTest(hook=hook, platform=platform):
+                    self.assertEqual(project["hooks"][hook][platform]["shell"], shell)
+                    self.assertIn(f"shared/utils.py {hook}", project["hooks"][hook][platform]["run"])
 
 
 if __name__ == "__main__":

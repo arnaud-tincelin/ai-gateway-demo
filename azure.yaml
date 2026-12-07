@@ -6,10 +6,20 @@ infra:
 
 hooks:
   preprovision:
-    shell: sh
-    run: uv run python shared/utils.py preprovision
-    interactive: false
+    posix:
+      shell: sh
+      run: uv run python shared/utils.py preprovision
+      interactive: false
+    windows:
+      shell: pwsh
+      run: uv run python shared/utils.py preprovision
+      interactive: false
   postprovision:
-    shell: sh
-    run: uv run python shared/utils.py postprovision
-    interactive: false
+    posix:
+      shell: sh
+      run: uv run python shared/utils.py postprovision
+      interactive: false
+    windows:
+      shell: pwsh
+      run: uv run python shared/utils.py postprovision
+      interactive: false

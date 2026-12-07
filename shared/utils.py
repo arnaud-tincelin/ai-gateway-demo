@@ -1,10 +1,13 @@
 import datetime
+import io
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -17,8 +20,9 @@ type JsonValue = (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-GATEWAY_API_VERSION = "2025-09-01-preview"
+GATEWAY_API_VERSION = "2026-11-01"
 MONITORING_PUBLISHER_ROLE = "3913510d-42f4-4e42-8a64-420c390055eb"
+TOKEN_USAGE_METRIC = "azure.ai_gateway.client.token.usage"
 
 RESET_FORMATTING = "\x1b[0m"
 BOLD_BLUE = "\x1b[1;34m"
@@ -67,12 +71,15 @@ def run(
 ) -> Output:
     if print_command_to_run:
         print_command(shlex.join(command))
+    # Resolve PATHEXT launchers such as Windows' az.cmd, which CreateProcess cannot find by bare name.
+    executable = [shutil.which(command[0]) or command[0], *command[1:]]
     start_time = time.monotonic()
     try:
         if stream_output:
             lines = []
             with subprocess.Popen(
-                command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                executable, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
             ) as process:
                 if process.stdout is None:
                     raise RuntimeError("Command output could not be captured.")
@@ -85,7 +92,8 @@ def run(
                 )
         else:
             result = subprocess.run(
-                command, capture_output=True, text=True, check=False
+                executable, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", check=False,
             )
     except OSError as error:
         print_error(error_message or "Unable to start the command.", str(error))
@@ -138,8 +146,8 @@ class LabConfig:
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,63}", self.environment_name):
             raise ValueError("Use an azd environment name of 1-64 letters, digits, or hyphens.")
         uuid.UUID(self.subscription_id)
-        if self.location not in ("swedencentral", "eastus2"):
-            raise ValueError("AI Gateway preview supports swedencentral and eastus2.")
+        if not re.fullmatch(r"[a-z0-9]+", self.location):
+            raise ValueError("Use an Azure region name such as swedencentral.")
 
 def _azd_args(*args: str) -> list[str]:
     return ["azd", "--cwd", str(ROOT), *args]
@@ -353,25 +361,22 @@ def configure_telemetry(
         "--resource-group", _string(lab, "resourceGroupName"), "--name", "ai-gateway-telemetry",
         "--template-file", str(ROOT / "infra" / "telemetry.bicep"),
         "--parameters", f"gatewayName={_string(gateway, 'name')}",
-        f"applicationInsightsId={insights_id}",
         f"metricsEndpoint={_string(properties, 'OTLPMetricsEndpoint')}",
         f"logsEndpoint={_string(properties, 'OTLPLogsEndpoint')}",
         f"tracesEndpoint={_string(properties, 'OTLPTracesEndpoint')}",
         "--only-show-errors", "--output", "none",
     ]
+    # Like the official telemetry script, retry any failure while the new DCR role assignment propagates.
     for attempt in range(10):
         try:
             run(command, ok_message="AI Gateway telemetry exporter deployed.")
-        except subprocess.CalledProcessError as error:
-            details = (error.stderr or "") + (error.output or "")
-            if attempt == 9 or not any(
-                code in details for code in (
-                    "AuthorizationFailed", "AuthorizationPermissionMismatch",
-                    "RBACAccessDenied", "Forbidden",
-                )
-            ):
+        except subprocess.CalledProcessError:
+            if attempt == 9:
                 raise
-            print_warning("Telemetry RBAC is still propagating. Retrying in 30 seconds.")
+            print_warning(
+                "The telemetry exporter deployment failed; the DCR role assignment may still be "
+                "propagating. Retrying in 30 seconds."
+            )
             time.sleep(30)
         else:
             return
@@ -384,21 +389,84 @@ def query_log_analytics(
     uuid.UUID(subscription_id)
     if not query.strip():
         raise ValueError("A nonempty Log Analytics query is required.")
-    result = _run_json(
-        [
-            "az", "rest", "--method", "post", "--subscription", subscription_id,
-            "--url", f"https://api.loganalytics.azure.com/v1/workspaces/{workspace_id}/query",
-            "--resource", "https://api.loganalytics.io",
-            "--body", json.dumps({"query": query, "timespan": "PT1H"}),
-            "--output", "json",
-        ],
-        ok_message="Log Analytics query succeeded.",
-    )
+    # Pass the KQL through a file: Windows' az.cmd would let cmd.exe reinterpret pipes and quotes in arguments.
+    with tempfile.TemporaryDirectory() as directory:
+        body_path = Path(directory) / "query.json"
+        body_path.write_text(json.dumps({"query": query, "timespan": "PT1H"}), encoding="utf-8")
+        result = _run_json(
+            [
+                "az", "rest", "--method", "post", "--subscription", subscription_id,
+                "--url", f"https://api.loganalytics.azure.com/v1/workspaces/{workspace_id}/query",
+                "--resource", "https://api.loganalytics.io",
+                "--body", f"@{body_path}", "--output", "json",
+            ],
+            ok_message="Log Analytics query succeeded.",
+            print_command_to_run=False,
+        )
     if "error" in result:
         raise RuntimeError(f"Log Analytics returned an error: {result['error']}")
     if not isinstance(result.get("tables"), list) or not result["tables"]:
         raise ValueError("Log Analytics did not return a results table.")
     return result
+
+
+def get_prometheus_endpoint(lab: dict[str, JsonValue]) -> str:
+    """Return the query endpoint of the managed Prometheus workspace that stores native token metrics."""
+    subscription_id = _string(lab, "subscriptionId")
+    insights_id = _string(_object(lab, "monitoring"), "applicationInsightsId")
+    component = _run_json(
+        [
+            "az", "rest", "--method", "get", "--subscription", subscription_id,
+            "--url", f"https://management.azure.com{insights_id}?api-version=2020-02-02",
+            "--output", "json",
+        ],
+        print_command_to_run=False,
+    )
+    workspace_id = _string(_object(component, "properties"), "AzureMonitorWorkspaceResourceId")
+    if not re.fullmatch(
+        r"/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[^/]+/providers/Microsoft\.Monitor/accounts/[^/]+",
+        workspace_id,
+        flags=re.IGNORECASE,
+    ):
+        raise ValueError("Application Insights did not report an Azure Monitor workspace.")
+    workspace = _run_json(
+        [
+            "az", "rest", "--method", "get", "--subscription", subscription_id,
+            "--url", f"https://management.azure.com{workspace_id}?api-version=2023-04-03",
+            "--output", "json",
+        ],
+        print_command_to_run=False,
+    )
+    endpoint = _string(_object(_object(workspace, "properties"), "metrics"), "prometheusQueryEndpoint")
+    if not re.fullmatch(r"https://[a-z0-9.-]+\.prometheus\.monitor\.azure\.com/?", endpoint):
+        raise ValueError("Unexpected Prometheus query endpoint.")
+    return endpoint.rstrip("/")
+
+
+def query_prometheus(endpoint: str, query: str) -> list[JsonValue]:
+    """Run an instant PromQL query with the signed-in Azure CLI identity. The token is never printed."""
+    if not re.fullmatch(r"https://[a-z0-9.-]+\.prometheus\.monitor\.azure\.com", endpoint):
+        raise ValueError("Expected an Azure Monitor workspace Prometheus query endpoint.")
+    if not query.strip():
+        raise ValueError("A nonempty PromQL query is required.")
+    token = _run_json(
+        [
+            "az", "account", "get-access-token",
+            "--resource", "https://prometheus.monitor.azure.com", "--output", "json",
+        ],
+        print_command_to_run=False,
+    )
+    response = requests.get(
+        f"{endpoint}/api/v1/query", params={"query": query}, timeout=60,
+        headers={"Authorization": f"Bearer {_string(token, 'accessToken')}"},
+    )
+    if not response.ok:
+        print_full_http_error(response)
+        response.raise_for_status()
+    data = response.json()
+    if data.get("status") != "success" or not isinstance(data.get("data", {}).get("result"), list):
+        raise RuntimeError(f"Prometheus query failed: {data.get('error', data)}")
+    return data["data"]["result"]
 
 
 def cleanup_lab(config: LabConfig, confirmation: str) -> None:
@@ -431,10 +499,18 @@ def cleanup_lab(config: LabConfig, confirmation: str) -> None:
             [
                 "az", "group", "list", "--subscription", config.subscription_id,
                 "--tag", f"azd-env-name={config.environment_name}",
-                "--query", "[].name", "--output", "json",
+                "--query", "[].{name:name,managedBy:managedBy}", "--output", "json",
             ]
         ).json_data
-        if groups != [resource_group_name]:
+        if not isinstance(groups, list) or not all(isinstance(group, dict) for group in groups):
+            raise ValueError("Azure did not return a resource group list.")
+        # Application Insights copies its tags to the OTLP managed group, which Azure deletes with the component.
+        insights_id = _string(_object(lab, "monitoring"), "applicationInsightsId").lower()
+        owned_groups = [
+            group.get("name") for group in groups
+            if str(group.get("managedBy") or "").lower() != insights_id
+        ]
+        if owned_groups != [resource_group_name]:
             raise ValueError("Other groups share this azd environment tag. Refusing broad cleanup.")
         run(
             _azd_args(
@@ -468,6 +544,10 @@ def print_full_http_error(response: requests.Response) -> None:
 
 
 if __name__ == "__main__":
+    # azd captures hook output through a pipe, which uses a legacy code page on Windows.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     if len(sys.argv) != 2 or sys.argv[1] not in ("preprovision", "postprovision"):
         raise ValueError("Usage: python shared/utils.py preprovision|postprovision")
     config = load_lab_config(os.environ.get("AZURE_ENV_NAME"))
