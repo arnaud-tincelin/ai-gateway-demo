@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The workspace is bind-mounted from the host, so Git sees a different owner.
-git config --global --add safe.directory "${PWD}"
+# The workspace is bind-mounted from the host, so Git sees a different owner. Run Git from / because
+# a Git worktree's .git file points to a host path that doesn't exist in the container.
+git -C / config --global --add safe.directory "${PWD}"
 
 az bicep install
 
