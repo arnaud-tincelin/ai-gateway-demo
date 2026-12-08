@@ -1,10 +1,13 @@
 {
   "name": "poc-genai-gateway-dev",
-  "image": "mcr.microsoft.com/devcontainers/base:debian",
+  // Debian 12: Microsoft's azure-cli apt repository has no Debian 13 build, and the feature's
+  // fallback would install the Azure CLI from public PyPI.
+  "image": "mcr.microsoft.com/devcontainers/base:bookworm",
   "features": {
-    "ghcr.io/devcontainers/features/python:1": { "version": "3.13", "installTools": true },
+    "ghcr.io/devcontainers/features/python:1": { "version": "3.13", "installTools": false },
     "ghcr.io/devcontainers/features/azure-cli:1": {},
-    "ghcr.io/azure/azure-dev/azd:1": {},
+    // The azd feature publishes 0.x versions only.
+    "ghcr.io/azure/azure-dev/azd:0": {},
     "ghcr.io/va-h/devcontainers-features/uv:1": { "shellautocompletion": true, "version": "latest" },
     "ghcr.io/devcontainers/features/git:1": {}
   },
@@ -31,6 +34,14 @@
   "remoteEnv": {
     "SSH_AUTH_SOCK": "/ssh-agent"
   },
+  "containerEnv": {
+    "UV_LINK_MODE": "copy"
+  },
+  // The Linux virtual environment lives in a volume, so a host .venv (for example a Windows one)
+  // is neither used nor overwritten inside the container.
+  "mounts": [
+    "source=aigw-labs-venv-${devcontainerId},target=${containerWorkspaceFolder}/.venv,type=volume"
+  ],
   "postCreateCommand": "bash .devcontainer/postCreate.sh",
   "forwardPorts": [],
   "updateContentCommand": "echo 'Devcontainer ready (features-based).'",

@@ -1,0 +1,4 @@
+# Store text files with LF line endings, so Windows checkouts also compare cleanly in the Linux dev container.
+* text=auto
+# Shell scripts run inside the Linux dev container, so keep LF line endings in Windows checkouts.
+*.sh text eol=lf

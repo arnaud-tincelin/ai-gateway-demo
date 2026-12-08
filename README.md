@@ -20,9 +20,12 @@ Inspired by [Azure AI Gateway labs](https://github.com/Azure/aigateway/tree/main
   `az provider show --namespace Microsoft.ApiManagement --query "resourceTypes[?resourceType=='aigateways'].locations | [0]"`.
 
 Azure CLI and azd are external tools, not Python packages. The dev container
-installs both and the Bicep editor extension. The azd hooks run with `sh` on
-Linux and macOS and with PowerShell 7 (`pwsh`) on Windows; the shared helpers
-resolve Windows launchers such as `az.cmd`.
+(Debian 12) installs both, Python 3.13, uv, and the Bicep editor extension. It
+installs the locked Python packages into a `.venv` container volume, so a host
+virtual environment such as a Windows one is neither used nor overwritten; on
+Microsoft-managed devices the packages come through the Central Feed Services
+proxy. The azd hooks run with `sh` on Linux and macOS and with PowerShell 7
+(`pwsh`) on Windows; the shared helpers resolve Windows launchers such as `az.cmd`.
 
 ## Deploy and run
 
